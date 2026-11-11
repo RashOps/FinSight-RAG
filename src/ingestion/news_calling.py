@@ -1,4 +1,5 @@
 import httpx
+import inspect
 from typing import Optional, Any, Dict
 
 from src.config import settings
@@ -28,6 +29,8 @@ class BaseNewsProvider:
             "Accept": "application/json, text/html, */*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
             "Connection": "keep-alive",
+            "Sec-Ch-Ua": '"Not_A Brand";v="99", "Chromium";v="120"',
+            "Sec-Fetch-Mode": "cors",
         }
 
 
@@ -110,7 +113,9 @@ class NewsApiProvider(BaseNewsProvider):
                     headers=self.headers
                 )
                 response.raise_for_status()
-                data = response.json()  # httpx: .json() is synchronous, no await
+                data = response.json()
+                if inspect.isawaitable(data):
+                    data = await data
                 logger.info(f"NewsAPI /everything: Found {data.get('totalResults', 0)} articles for '{q}'")
                 return data
         except httpx.HTTPError as e:
@@ -171,7 +176,9 @@ class NewsApiProvider(BaseNewsProvider):
                     headers=self.headers
                 )
                 response.raise_for_status()
-                data = response.json()  # httpx: .json() is synchronous, no await
+                data = response.json()
+                if inspect.isawaitable(data):
+                    data = await data
                 logger.info(f"NewsAPI /top-headlines: Found {len(data.get('articles', []))} headlines")
                 return data
         except httpx.HTTPError as e:
@@ -284,7 +291,9 @@ class MarketauxProvider(BaseNewsProvider):
                     headers=self.headers
                 )
                 response.raise_for_status()
-                data = response.json()  # httpx: .json() is synchronous, no await
+                data = response.json()
+                if inspect.isawaitable(data):
+                    data = await data
                 logger.info(f"Marketaux: Found {len(data.get('data', []))} financial news articles")
                 return data
         except httpx.HTTPError as e:

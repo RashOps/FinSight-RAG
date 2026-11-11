@@ -1,4 +1,5 @@
 from typing import Optional, Any, Dict, List
+import inspect
 from src.config import settings
 from src.utils.logger import get_logger
 import httpx
@@ -75,7 +76,9 @@ class FinnhubNewsProvider:
                     params=params
                 )
                 response.raise_for_status()
-                data = response.json()  # httpx returns the object directly, no await
+                data = response.json()
+                if inspect.isawaitable(data):
+                    data = await data
                 # Finnhub returns a plain list, not {"data": [...]}
                 if isinstance(data, list):
                     data = {"data": data}

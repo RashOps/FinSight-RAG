@@ -57,7 +57,7 @@ def _setup_llm() -> LLM:
         logger.info("Initializing Groq LLM")
         return Groq(
             api_key=settings.groq_api_key,
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-20b",
             temperature=0.1,  # Low temperature for consistent financial analysis
             max_tokens=1024,  # Reasonable limit for responses
             timeout=settings.request_timeout
