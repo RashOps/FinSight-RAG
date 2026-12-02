@@ -38,6 +38,21 @@ class StealthResponse:
     headers: dict[str, str] = field(default_factory=dict)
 
 
+class UpstreamHTTPStatusError(RuntimeError):
+    """An upstream HTTP status that should not trigger another access route."""
+
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(f"Upstream returned HTTP {status_code}")
+
+
+class ProxyAuthenticationError(RuntimeError):
+    """The configured proxy rejected its credentials."""
+
+    def __init__(self) -> None:
+        super().__init__("Proxy authentication failed (HTTP 407)")
+
+
 class StealthHttpClient:
     """Async HTTP client with multi-strategy anti-bot evasion.
 
@@ -98,6 +113,8 @@ class StealthHttpClient:
                 resp = await self._curl_request(url, self._primary_impersonate)
                 if resp:
                     return resp
+            except (ProxyAuthenticationError, UpstreamHTTPStatusError):
+                raise
             except Exception as exc:
                 msg = f"curl_cffi/{self._primary_impersonate} attempt {attempt + 1}: {exc}"
                 logger.warning(msg)
@@ -111,10 +128,17 @@ class StealthHttpClient:
                 if resp:
                     logger.info("Scrape.do fallback succeeded for %s", url)
                     return resp
+            except ProxyAuthenticationError:
+                logger.error(
+                    "Scrape.do proxy authentication failed; verify SCRAPE_DO_API_KEY."
+                )
+                raise
+            except UpstreamHTTPStatusError:
+                raise
             except Exception as exc:
-                msg = f"Scrape.do API fallback: {exc}"
-                logger.warning(msg)
-                errors.append(msg)
+                error_name = type(exc).__name__
+                logger.warning("Scrape.do API fallback failed (%s)", error_name)
+                errors.append(f"Scrape.do API fallback: {error_name}")
             await self._rate_limit()
 
         # Strategy 3 — curl_cffi with fallback impersonation targets
@@ -126,6 +150,8 @@ class StealthHttpClient:
                 if resp:
                     logger.info("Fallback impersonate=%s succeeded for %s", target, url)
                     return resp
+            except (ProxyAuthenticationError, UpstreamHTTPStatusError):
+                raise
             except Exception as exc:
                 msg = f"curl_cffi/{target} fallback: {exc}"
                 logger.warning(msg)
@@ -138,6 +164,8 @@ class StealthHttpClient:
             if resp:
                 logger.info("httpx fallback succeeded for %s", url)
                 return resp
+        except (ProxyAuthenticationError, UpstreamHTTPStatusError):
+            raise
         except Exception as exc:
             msg = f"httpx fallback: {exc}"
             logger.warning(msg)
@@ -173,19 +201,11 @@ class StealthHttpClient:
                 allow_redirects=True,
             )
 
-        if response.status_code == 403:
-            logger.warning(
-                "403 Forbidden from %s (impersonate=%s)", url, impersonate
-            )
-            return None
+        if response.status_code == 407:
+            raise ProxyAuthenticationError()
 
-        if response.status_code == 429:
-            retry_after = int(response.headers.get("Retry-After", "10"))
-            logger.warning(
-                "429 Rate Limited from %s — waiting %ds", url, retry_after
-            )
-            await asyncio.sleep(retry_after)
-            return None
+        if response.status_code in (401, 403, 429):
+            raise UpstreamHTTPStatusError(response.status_code)
 
         response.raise_for_status()
 
@@ -210,11 +230,6 @@ class StealthHttpClient:
         # Call the original target URL using the Scrape.do proxy
         resp = await self._curl_request(url, self._primary_impersonate, proxy=proxy_url)
         
-        # 407 means Proxy Authentication Required
-        if resp and resp.status_code in (401, 407):
-            logger.error("Scrape.do Proxy authentication failed. Check your API key.")
-            return None
-            
         return resp
 
     async def _httpx_fallback(self, url: str) -> Optional[StealthResponse]:
@@ -230,11 +245,11 @@ class StealthHttpClient:
         ) as client:
             response = await client.get(url)
 
-        if response.status_code in (403, 429):
-            logger.warning(
-                "httpx fallback got %d from %s", response.status_code, url
-            )
-            return None
+        if response.status_code == 407:
+            raise ProxyAuthenticationError()
+
+        if response.status_code in (401, 403, 429):
+            raise UpstreamHTTPStatusError(response.status_code)
 
         response.raise_for_status()
         text = response.text
