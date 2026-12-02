@@ -8,11 +8,9 @@ on:
 
 jobs:
   vectorize-data:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-
-    # S'exécute toujours après le collector, qu'il réussisse ou échoue
-    # Le vectorizer a ses propres protections pour gérer les cas où peu d'articles ont été scrapés
 
     env:
       qdrant_url: ${{ secrets.QDRANT_URL }}

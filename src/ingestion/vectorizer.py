@@ -40,14 +40,27 @@ def get_article(numb_articles: int = 5) -> list:
 
     try:
         db = get_db()
-        collection = db["news-scraped"]
+        articles = []
+        failed_limit = (numb_articles + 1) // 2
+        failed_collection = db["failed-dlq"]
+        partial_result = failed_collection.find(
+            {"vectorized": False, "content_status": "partial"}
+        ).sort("published_at", -1).limit(failed_limit)
+        articles.extend(
+            {**article, "_collection": "failed-dlq"}
+            for article in partial_result
+        )
 
-        # Find non-vectorized articles, sorted by publication date (newest first)
-        result = collection.find(
-            {"vectorized": False}
-        ).sort("published_at", -1).limit(numb_articles)
-
-        articles = list(result)
+        remaining = numb_articles - len(articles)
+        if remaining:
+            collection = db["news-scraped"]
+            result = collection.find(
+                {"vectorized": False}
+            ).sort("published_at", -1).limit(remaining)
+            articles.extend(
+                {**article, "_collection": "news-scraped"}
+                for article in result
+            )
 
         logger.info("Loaded %d articles for vectorization", len(articles))
         return articles
@@ -103,6 +116,8 @@ def convert_to_doc(data: list):
                 text=text_to_embed.strip(),
                 metadata={
                     "_id": article.get("_id"),
+                    "_collection": article.get("_collection", "news-scraped"),
+                    "content_status": article.get("content_status", "full"),
                     "published": article.get("published_at"),
                     "source": article.get("source", "Unknown"),
                     "url": article.get("url", ""),
@@ -233,14 +248,13 @@ def update_mongodb_after_vectorization(nodes):
 
     try:
         db = get_db()
-        collection = db["news-scraped"]
         logger.debug("MongoDB connection established")
     except Exception as e:
         logger.error("MongoDB connection failed: %s", e)
         raise Exception(f"MongoDB connection error: {e}")
 
     # Group chunk IDs by article ID
-    article_to_chunks = {}
+    article_to_chunks: dict[tuple[str, object], list[str]] = {}
     vectorized_at = datetime.now(timezone.utc)
 
     logger.debug("Grouping chunk IDs by article ID")
@@ -248,55 +262,84 @@ def update_mongodb_after_vectorization(nodes):
         for node in nodes:
             mongo_id = node.metadata.get("_id")
             chunk_id = node.node_id
+            collection_name = node.metadata.get("_collection", "news-scraped")
 
             if not mongo_id:
                 logger.warning("Node missing _id in metadata, skipping")
                 continue
+            if collection_name not in {"news-scraped", "failed-dlq"}:
+                raise ValueError(
+                    f"Unsupported article collection for vectorization: {collection_name}"
+                )
 
-            if mongo_id not in article_to_chunks:
-                article_to_chunks[mongo_id] = []
+            article_key = (collection_name, mongo_id)
+            if article_key not in article_to_chunks:
+                article_to_chunks[article_key] = []
 
-            article_to_chunks[mongo_id].append(chunk_id)
+            article_to_chunks[article_key].append(chunk_id)
 
-        logger.info("Successfully grouped %d articles with chunks", len(article_to_chunks))
+        logger.info(
+            "Successfully grouped %d articles with chunks",
+            len(article_to_chunks),
+        )
 
     except Exception as e:
         logger.error("Failed to group chunk IDs: %s", e)
         raise Exception(f"Chunk ID grouping failed: {e}")
 
     # Prepare bulk update operations
-    operations = []
+    operations: dict[str, list[UpdateOne]] = {
+        "news-scraped": [],
+        "failed-dlq": [],
+    }
     logger.debug("Preparing MongoDB update operations")
 
     try:
-        for mongo_id, chunk_ids_list in article_to_chunks.items():
+        for (collection_name, mongo_id), chunk_ids_list in article_to_chunks.items():
+            fields = {
+                "vectorized": True,
+                "vectorized_at": vectorized_at,
+                "qdrant_chunk_ids": chunk_ids_list,
+            }
+            if collection_name == "failed-dlq":
+                fields["index_status"] = "indexed_partial"
             operation = UpdateOne(
                 filter={"_id": mongo_id},
-                update={"$set": {
-                    "vectorized": True,
-                    "vectorized_at": vectorized_at,
-                    "qdrant_chunk_ids": chunk_ids_list
-                }}
+                update={"$set": fields},
             )
-            operations.append(operation)
+            operations[collection_name].append(operation)
 
-        logger.info("Prepared %d update operations", len(operations))
+        logger.info(
+            "Prepared %d update operations",
+            sum(len(collection_ops) for collection_ops in operations.values()),
+        )
 
     except Exception as e:
         logger.error("Failed to prepare update operations: %s", e)
         raise Exception(f"Update operation preparation failed: {e}")
 
     # Execute bulk write
-    if operations:
-        try:
-            result = collection.bulk_write(operations, ordered=False)
-            logger.info("MongoDB update completed: %d modified, %d matched",
-                       result.modified_count, result.matched_count)
-        except Exception as e:
-            logger.error("Bulk write operation failed: %s", e)
-            raise Exception(f"MongoDB bulk update failed: {e}")
-    else:
+    if not any(operations.values()):
         logger.warning("No update operations to execute")
+        return
+
+    try:
+        for collection_name, collection_operations in operations.items():
+            if not collection_operations:
+                continue
+            result = db[collection_name].bulk_write(
+                collection_operations,
+                ordered=False,
+            )
+            logger.info(
+                "MongoDB %s update completed: %d modified, %d matched",
+                collection_name,
+                result.modified_count,
+                result.matched_count,
+            )
+    except Exception as e:
+        logger.error("Bulk write operation failed: %s", e)
+        raise Exception(f"MongoDB bulk update failed: {e}")
 
 def vectorize_articles(num_articles: int = 5, embedding_model: str = None):
     """

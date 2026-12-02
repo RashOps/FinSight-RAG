@@ -151,7 +151,16 @@ Une fois l'API démarrée, accédez à la documentation interactive :
 
 #### Collecte automatique (via GitHub Actions)
 
-Le pipeline d'ingestion s'exécute automatiquement toutes les 6 heures via GitHub Actions.
+Le pipeline d'ingestion s'exécute chaque dimanche à 00h UTC. Il traite au plus
+3 nouveaux articles par flux et les persiste par petits lots. La vectorisation
+est lancée après la réussite ou l'échec de l'ingestion, mais pas après son
+annulation.
+
+Le worker DLQ retente les articles deux fois par semaine. Après 10 retries
+supplémentaires à l'échec initial, il les archive dans `failed-dlq`; un résumé
+RSS d'au moins 100 caractères est conservé comme contenu partiel à vectoriser.
+Les workflows de maintien en activité pingent Hugging Face chaque jour et
+Qdrant environ tous les cinq jours.
 
 #### Collecte manuelle
 

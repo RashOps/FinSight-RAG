@@ -9,35 +9,24 @@ on:
 jobs:
   ping-hf-space:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    env:
+      HF_SPACE_URL: ${{ secrets.HF_SPACE_URL }}
 
     steps:
       - name: Ping Health Endpoint
-        # Utilisation de curl pour envoyer une requête GET simple
-        # Remplacez l'URL ci-dessous par l'URL réelle de votre espace Hugging Face
-        # (ex: https://votre-pseudo-finsight-rag.hf.space/health)
         run: |
-          # Vous pouvez aussi utiliser une variable secrète Github: ${{ secrets.HF_SPACE_URL }}
-          URL="${{ secrets.HF_SPACE_URL }}"
-          
-          if [ -z "$URL" ]; then
+          if [ -z "$HF_SPACE_URL" ]; then
             echo "::error::La variable secrète HF_SPACE_URL n'est pas définie."
-            echo "Veuillez ajouter votre URL Hugging Face dans les secrets GitHub ou la coder en dur dans ce fichier."
             exit 1
           fi
-          
-          echo "Pinging $URL ..."
-          
-          # curl silencieux, suit les redirections, s'arrête après 10s
-          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -L --max-time 10 "$URL")
-          
-          echo "Status Code: $HTTP_STATUS"
-          
-          if [ "$HTTP_STATUS" -eq 200 ] || [ "$HTTP_STATUS" -eq 301 ] || [ "$HTTP_STATUS" -eq 302 ]; then
-            echo "Ping réussi, le service est éveillé."
-            exit 0
-          else
-            echo "::warning::Le ping a retourné un statut inattendu ($HTTP_STATUS). Le service met peut-être du temps à se réveiller."
-            # On ne fait pas échouer le script car le but est juste de l'éveiller
-            exit 0
+
+          if ! HTTP_STATUS=$(curl --silent --show-error --location --fail \
+            --retry 3 --retry-delay 10 --retry-all-errors --retry-max-time 360 \
+            --connect-timeout 15 --max-time 120 \
+            --output /dev/null --write-out "%{http_code}" "$HF_SPACE_URL"); then
+            echo "::error::Le ping Hugging Face a échoué après les tentatives de réveil."
+            exit 1
           fi
+
+          echo "Ping Hugging Face réussi (HTTP $HTTP_STATUS)."

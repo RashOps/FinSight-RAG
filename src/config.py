@@ -215,7 +215,7 @@ class Settings(BaseSettings):
 
     # DLQ Settings
     dlq_max_retries: int = Field(
-        default=3,
+        default=10,
         description="Maximum number of retries for articles in the DLQ",
         ge=1,
         le=10

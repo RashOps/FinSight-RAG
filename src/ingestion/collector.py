@@ -25,6 +25,9 @@ from src.utils.logger import get_logger
 # Logger
 logger = get_logger(__name__)
 
+ARTICLE_SAVE_BATCH_SIZE = 3
+MIN_PARTIAL_SUMMARY_LENGTH = 100
+
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # RSS Fetching & Parsing
@@ -233,7 +236,15 @@ def validate_article_data(article: Dict[str, Any]) -> bool:
     return True
 
 
-def save_to_dlq(article_url: str, title: str, source: str, error_reason: str) -> None:
+def save_to_dlq(
+    article_url: str,
+    title: str,
+    source: str,
+    error_reason: str,
+    *,
+    summary: str = "",
+    published_at: Optional[datetime] = None,
+) -> None:
     """Save a failed article to the Dead Letter Queue for later retry."""
     try:
         db = get_db()
@@ -241,22 +252,29 @@ def save_to_dlq(article_url: str, title: str, source: str, error_reason: str) ->
         article_id = generate_content_hash(article_url)
         
         now = datetime.now(timezone.utc)
+        fields = {
+            "url": article_url,
+            "title": title,
+            "source": source,
+            "error_reason": error_reason,
+            "last_attempt_at": now,
+        }
+        if summary:
+            fields["summary"] = summary
+        if published_at:
+            fields["published_at"] = published_at
         
         dlq_collection.update_one(
             {"_id": article_id},
             {
-                "$set": {
-                    "url": article_url,
-                    "title": title,
-                    "source": source,
-                    "error_reason": error_reason,
-                    "last_attempt_at": now,
-                },
+                "$set": fields,
                 "$setOnInsert": {
                     "first_failed_at": now,
                     "status": "pending",
+                    "retry_attempts": 0,
+                    "retry_count": 0,
                 },
-                "$inc": {"retry_count": 1}
+                "$inc": {"initial_failure_count": 1}
             },
             upsert=True
         )
@@ -338,24 +356,10 @@ async def create_payload(
                 error_count += 1
                 continue
 
-            # Extract content (async)
-            content = await fetch_article_text(client, article_url)
-            if not content:
-                logger.warning("Failed to extract content for article: %s", title)
-                source_name = feed.get('title', 'Unknown Source')
-                save_to_dlq(article_url, title, source_name, "Extraction returned empty content or failed")
-                error_count += 1
-                continue
-
-            # Extract summary/description
-            summary = ""
-            if hasattr(entry, 'summary'):
-                summary = getattr(entry, 'summary', '')
-            elif hasattr(entry, 'description'):
-                summary = getattr(entry, 'description', '')
+            # Keep RSS metadata as a fallback if full-text extraction never succeeds.
+            summary = getattr(entry, 'summary', None) or getattr(entry, 'description', '')
             summary = summary.strip()
 
-            # Extract publication date
             published_date = None
             if hasattr(entry, 'updated'):
                 published_date = standardize_date(getattr(entry, 'updated', ''))
@@ -364,8 +368,23 @@ async def create_payload(
 
             if not published_date:
                 logger.warning("Could not parse publication date for article: %s", title)
-                # Use current time as fallback
                 published_date = datetime.now(timezone.utc)
+
+            # Extract content (async)
+            content = await fetch_article_text(client, article_url)
+            if not content:
+                logger.warning("Failed to extract content for article: %s", title)
+                source_name = feed.get('title', 'Unknown Source')
+                save_to_dlq(
+                    article_url,
+                    title,
+                    source_name,
+                    "Extraction returned empty content or failed",
+                    summary=summary,
+                    published_at=published_date,
+                )
+                error_count += 1
+                continue
 
             # Generate unique ID from URL
             article_id = generate_content_hash(article_url)
@@ -474,10 +493,10 @@ def setup_database_indexes() -> None:
         dlq_collection = db["news-dlq"]
         dlq_collection.create_index([("status", pymongo.ASCENDING)])
         dlq_collection.create_index([("retry_count", pymongo.ASCENDING)])
-        dlq_collection.create_index(
-            [("last_attempt_at", pymongo.DESCENDING)],
-            expireAfterSeconds=7 * 24 * 60 * 60,  # 7 days TTL for DLQ
-            name="ttl_dlq_last_attempt"
+        failed_collection = db["failed-dlq"]
+        failed_collection.create_index(
+            [("vectorized", pymongo.ASCENDING)],
+            name="failed_dlq_vectorized_status",
         )
 
         logger.info("Database indexes setup completed")
@@ -560,6 +579,59 @@ def save_news_to_db(news_list: List[Dict[str, Any]]) -> Dict[str, int]:
         stats["errors"] += len(operations)
         raise RuntimeError(f"Database bulk write failed: {e}") from e
 
+def _remove_legacy_dlq_ttl(dlq_collection) -> None:
+    indexes = dlq_collection.index_information()
+    if "ttl_dlq_last_attempt" in indexes:
+        dlq_collection.drop_index("ttl_dlq_last_attempt")
+
+
+def _retry_attempts(item: Dict[str, Any]) -> int:
+    if "retry_attempts" in item:
+        return int(item["retry_attempts"])
+    return max(int(item.get("retry_count", 0)) - 1, 0)
+
+
+def _archive_terminal_dlq_item(
+    dlq_collection,
+    failed_collection,
+    item: Dict[str, Any],
+    now: datetime,
+) -> bool:
+    source_id = item["_id"]
+    summary = str(item.get("summary") or "").strip()
+    can_index = len(summary) >= MIN_PARTIAL_SUMMARY_LENGTH
+    archive_id = f"failed-dlq:{source_id}"
+
+    archived_item = {
+        key: value
+        for key, value in item.items()
+        if key != "_id"
+    }
+    archived_item.update({
+        "_id": archive_id,
+        "source_dlq_id": source_id,
+        "status": "failed_permanently",
+        "failed_at": now,
+        "content_status": "partial" if can_index else "unindexable",
+        "content": (
+            "RSS summary only; full article extraction failed.\n\n" + summary
+            if can_index
+            else ""
+        ),
+        "vectorized": False,
+        "vectorized_at": None,
+        "qdrant_chunk_ids": [],
+    })
+
+    failed_collection.update_one(
+        {"_id": archive_id},
+        {"$setOnInsert": archived_item},
+        upsert=True,
+    )
+    dlq_collection.delete_one({"_id": source_id})
+    return can_index
+
+
 async def process_dlq(client: StealthHttpClient) -> Dict[str, int]:
     """Process pending articles in the Dead Letter Queue.
 
@@ -570,17 +642,36 @@ async def process_dlq(client: StealthHttpClient) -> Dict[str, int]:
         Dict with DLQ processing statistics.
     """
     logger.info("Starting DLQ processing")
-    stats = {"processed": 0, "recovered": 0, "failed_permanently": 0, "errors": 0}
+    stats = {
+        "processed": 0,
+        "recovered": 0,
+        "failed_permanently": 0,
+        "partial_index_candidates": 0,
+        "errors": 0,
+    }
     
     try:
         db = get_db()
         dlq_collection = db["news-dlq"]
+        failed_collection = db["failed-dlq"]
+        _remove_legacy_dlq_ttl(dlq_collection)
         
-        # Find pending articles under max retries
-        pending_items = list(dlq_collection.find({
-            "status": "pending",
-            "retry_count": {"$lt": settings.dlq_max_retries}
-        }).limit(20)) # Process in small batches
+        terminal_items = list(
+            dlq_collection.find({"status": "failed_permanently"}).limit(20)
+        )
+        for item in terminal_items:
+            is_indexable = _archive_terminal_dlq_item(
+                dlq_collection,
+                failed_collection,
+                item,
+                datetime.now(timezone.utc),
+            )
+            stats["failed_permanently"] += 1
+            stats["partial_index_candidates"] += int(is_indexable)
+
+        pending_items = list(
+            dlq_collection.find({"status": "pending"}).limit(20)
+        )
         
         if not pending_items:
             logger.info("DLQ is empty or has no items eligible for retry")
@@ -594,6 +685,34 @@ async def process_dlq(client: StealthHttpClient) -> Dict[str, int]:
             url = item["url"]
             title = item["title"]
             source = item.get("source", "Unknown Source")
+            retry_attempts = _retry_attempts(item)
+
+            if retry_attempts >= settings.dlq_max_retries:
+                dlq_collection.update_one(
+                    {"_id": article_id},
+                    {
+                        "$set": {
+                            "status": "failed_permanently",
+                            "retry_attempts": retry_attempts,
+                            "retry_count": retry_attempts,
+                        }
+                    },
+                )
+                terminal_item = {
+                    **item,
+                    "status": "failed_permanently",
+                    "retry_attempts": retry_attempts,
+                    "retry_count": retry_attempts,
+                }
+                is_indexable = _archive_terminal_dlq_item(
+                    dlq_collection,
+                    failed_collection,
+                    terminal_item,
+                    datetime.now(timezone.utc),
+                )
+                stats["failed_permanently"] += 1
+                stats["partial_index_candidates"] += int(is_indexable)
+                continue
             
             logger.debug("DLQ Retrying: %s", url)
             
@@ -629,33 +748,55 @@ async def process_dlq(client: StealthHttpClient) -> Dict[str, int]:
                     # Mark as resolved in DLQ
                     dlq_collection.update_one(
                         {"_id": article_id},
-                        {"$set": {"status": "resolved", "resolved_at": now}}
+                        {
+                            "$set": {
+                                "status": "resolved",
+                                "resolved_at": now,
+                                "retry_attempts": retry_attempts,
+                                "retry_count": retry_attempts,
+                            }
+                        },
                     )
                     stats["recovered"] += 1
                 else:
                     stats["errors"] += 1
             else:
                 # Still failing
-                new_retry_count = item.get("retry_count", 0) + 1
+                new_retry_count = retry_attempts + 1
                 update_doc = {
                     "last_attempt_at": now,
+                    "retry_attempts": new_retry_count,
                     "retry_count": new_retry_count,
                     "error_reason": "Extraction still failing after DLQ retry"
                 }
                 
                 if new_retry_count >= settings.dlq_max_retries:
                     update_doc["status"] = "failed_permanently"
-                    stats["failed_permanently"] += 1
-                    logger.warning("DLQ item %s reached max retries and permanently failed", article_id)
+                    logger.warning(
+                        "DLQ item %s reached %d retries",
+                        article_id,
+                        new_retry_count,
+                    )
                 
                 dlq_collection.update_one(
                     {"_id": article_id},
                     {"$set": update_doc}
                 )
+                if new_retry_count >= settings.dlq_max_retries:
+                    terminal_item = {**item, **update_doc}
+                    is_indexable = _archive_terminal_dlq_item(
+                        dlq_collection,
+                        failed_collection,
+                        terminal_item,
+                        now,
+                    )
+                    stats["failed_permanently"] += 1
+                    stats["partial_index_candidates"] += int(is_indexable)
 
     except Exception as e:
         logger.error("DLQ processing failed: %s", e)
         stats["errors"] += 1
+        raise
 
     logger.info("DLQ processing completed: %s", stats)
     return stats
@@ -680,6 +821,8 @@ async def collect_articles_from_feed(
         Dict with collection statistics.
     """
     logger.info("Starting article collection from feed: %s", feed_url)
+    saved_articles = 0
+    database_stats = {"inserted": 0, "updated": 0, "errors": 0}
 
     try:
         # Fetch RSS feed
@@ -687,23 +830,44 @@ async def collect_articles_from_feed(
 
         # Parse feed
         entries, feed_info = parse_news(rss_content)
-
-        # Create payloads
-        articles = await create_payload(client, entries, feed_info, max_articles)
-
-        # Save to database
-        if articles:
-            save_stats = save_news_to_db(articles)
-            logger.info("Collection completed for %s: %s", feed_url, save_stats)
+        new_entries = _get_new_feed_entries(entries, max_articles)
+        if not new_entries:
+            logger.info("No new articles in feed %s", feed_url)
             return {
                 "success": True,
                 "feed_url": feed_url,
-                "articles_collected": len(articles),
-                "database_stats": save_stats,
+                "articles_collected": 0,
+                "database_stats": database_stats,
                 "feed_title": feed_info.get('title', 'Unknown'),
             }
 
-        logger.warning("No articles collected from %s", feed_url)
+        for offset in range(0, len(new_entries), ARTICLE_SAVE_BATCH_SIZE):
+            entry_batch = new_entries[offset:offset + ARTICLE_SAVE_BATCH_SIZE]
+            articles = await create_payload(
+                client,
+                entry_batch,
+                feed_info,
+                numb_articles=len(entry_batch),
+            )
+            if not articles:
+                continue
+
+            batch_stats = save_news_to_db(articles)
+            for key in database_stats:
+                database_stats[key] += batch_stats.get(key, 0)
+            saved_articles += len(articles)
+
+        if saved_articles:
+            logger.info("Collection completed for %s: %s", feed_url, database_stats)
+            return {
+                "success": True,
+                "feed_url": feed_url,
+                "articles_collected": saved_articles,
+                "database_stats": database_stats,
+                "feed_title": feed_info.get('title', 'Unknown'),
+            }
+
+        logger.warning("No articles could be processed from %s", feed_url)
         return {
             "success": False,
             "feed_url": feed_url,
@@ -716,9 +880,58 @@ async def collect_articles_from_feed(
         return {
             "success": False,
             "feed_url": feed_url,
-            "articles_collected": 0,
+            "articles_collected": saved_articles,
+            "database_stats": database_stats,
             "error": str(e),
         }
+
+
+def _get_new_feed_entries(entries: List[Any], limit: int) -> List[Any]:
+    candidates: list[tuple[Any, str]] = []
+    candidate_ids: list[str] = []
+    seen_ids: set[str] = set()
+
+    for entry in entries:
+        article_url = getattr(entry, "link", None) or getattr(entry, "url", None)
+        if not article_url:
+            continue
+        article_id = generate_content_hash(article_url)
+        if article_id not in seen_ids:
+            seen_ids.add(article_id)
+            candidates.append((entry, article_id))
+            candidate_ids.append(article_id)
+
+    if not candidate_ids:
+        return []
+
+    db = get_db()
+    existing_ids = {
+        record["_id"]
+        for record in db["news-scraped"].find(
+            {"_id": {"$in": candidate_ids}},
+            {"_id": 1},
+        )
+    }
+    existing_ids.update(
+        record["_id"]
+        for record in db["news-dlq"].find(
+            {"_id": {"$in": candidate_ids}},
+            {"_id": 1},
+        )
+    )
+    existing_ids.update(
+        record["source_dlq_id"]
+        for record in db["failed-dlq"].find(
+            {"source_dlq_id": {"$in": candidate_ids}},
+            {"source_dlq_id": 1},
+        )
+    )
+
+    return [
+        entry
+        for entry, article_id in candidates
+        if article_id not in existing_ids
+    ][:limit]
 
 
 async def run_ingestion_pipeline(max_articles: int = None) -> Dict[str, Any]:
