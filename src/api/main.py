@@ -1,20 +1,30 @@
+import inspect
+import json
+import math
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable, List, Literal
+
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import ValidationError
 from contextlib import asynccontextmanager
-from typing import List
-import time
+from starlette.concurrency import run_in_threadpool
 
 from src.api.schemas import (
     QueryRequest, QueryResponse, ArticleSchema,
     HealthResponse, DatabaseStatusResponse, ArticleStatusResponse,
-    ProvidersResponse, ProviderStatus, SearchSourcesRequest, SearchSourcesResponse
+    ProvidersResponse, ProviderStatus, SearchSourcesRequest, SearchSourcesResponse,
+    ReadinessResponse, JobAcceptedResponse, JobStatusResponse, ProviderHealthResponse
 )
 from src.config import settings
 from src.utils.db_client import get_db
 from src.utils.logger import get_logger
-from src.rag.engine import get_query_engine, build_query_engine_from_documents
+from src.utils.job_store import create_job, get_job, update_job
+from src.rag.engine import (
+    get_query_engine, build_query_engine_from_documents, check_qdrant_connection
+)
 from src.rag.live_provider_manager import LiveProviderManager
 from llama_index.core import Settings
 from src.ingestion.collector import (
@@ -27,7 +37,7 @@ from src.ingestion.source import RSS_FEEDS
 logger = get_logger(__name__)
 
 
-def _validate_query_sources(sources: List[str]) -> List[str]:
+def _validate_query_sources(sources: List[str] | None) -> List[str]:
     if sources is None:
         return list(settings.default_search_sources)
 
@@ -37,7 +47,87 @@ def _validate_query_sources(sources: List[str]) -> List[str]:
             status_code=400,
             detail=f"Invalid search source(s): {', '.join(invalid)}"
         )
+    if not sources:
+        raise HTTPException(status_code=400, detail="At least one search source is required")
     return sources
+
+
+def _source_urls_from_response(response: Any) -> list[str]:
+    urls: list[str] = []
+    for scored_node in getattr(response, "source_nodes", []) or []:
+        node = getattr(scored_node, "node", scored_node)
+        metadata = getattr(node, "metadata", {}) or {}
+        url = metadata.get("url")
+        if isinstance(url, str) and url:
+            urls.append(url)
+    return list(dict.fromkeys(urls))
+
+def _retrieval_score_from_response(response: Any) -> float | None:
+    scores = []
+    for scored_node in getattr(response, "source_nodes", []) or []:
+        score = getattr(scored_node, "score", None)
+        if isinstance(score, (int, float)) and math.isfinite(score):
+            scores.append(float(score))
+    return max(scores) if scores else None
+
+
+def _json_compatible(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    return json.loads(json.dumps(value, default=str))
+
+
+async def _run_and_record_job(
+    job_id: str,
+    task: Callable[..., Any],
+    *args: Any,
+) -> None:
+    try:
+        await run_in_threadpool(update_job, job_id, "running")
+        result = task(*args)
+        if inspect.isawaitable(result):
+            result = await result
+        await run_in_threadpool(
+            update_job,
+            job_id,
+            "succeeded",
+            result=_json_compatible(result),
+        )
+    except Exception as exc:
+        logger.error("Background job %s failed (%s)", job_id, type(exc).__name__)
+        try:
+            await run_in_threadpool(
+                update_job,
+                job_id,
+                "failed",
+                error=f"{type(exc).__name__}; see server logs for details",
+            )
+        except Exception as store_error:
+            logger.error(
+                "Could not persist failure for background job %s (%s)",
+                job_id,
+                type(store_error).__name__,
+            )
+
+
+async def _submit_job(
+    background_tasks: BackgroundTasks,
+    job_type: str,
+    task: Callable[..., Any],
+    *args: Any,
+) -> JobAcceptedResponse:
+    try:
+        job = await run_in_threadpool(create_job, job_type)
+    except Exception as exc:
+        logger.error("Could not create %s job (%s)", job_type, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Job tracking is unavailable") from exc
+
+    background_tasks.add_task(_run_and_record_job, job["job_id"], task, *args)
+    return JobAcceptedResponse(
+        job_id=job["job_id"],
+        status="queued",
+        status_url=f"/jobs/{job['job_id']}",
+    )
 
 
 def _merge_scraping_and_live_answers(query: str, scraping_answer: str, live_answer: str) -> str:
@@ -243,26 +333,45 @@ async def root():
 
 @app.get("/health", response_model=HealthResponse, tags=["Health"])
 async def health_check():
-    """Comprehensive health check endpoint"""
-    database_error = None
-    try:
-        # Check database connection
-        db = get_db()
-        db.command('ping')
-    except Exception as e:
-        database_error = e
-        logger.warning("Health check database warning: %s", e)
-
-    # This endpoint is a liveness check; external dependencies are reported in
-    # logs without preventing the API process from being considered alive.
-    if getattr(app.state, 'query_engine', None) is None:
-        logger.warning("Health check warning: query engine not initialized")
-    if database_error is not None:
-        logger.warning("Health check warning: database unavailable")
-
+    """Liveness check for the API process."""
     return HealthResponse(
         status="healthy",
-        message="All systems operational"
+        message="API process is alive"
+    )
+
+@app.get("/ready", response_model=ReadinessResponse, tags=["Health"])
+async def readiness_check():
+    """Check whether the API can serve requests using its required dependencies."""
+    dependencies: dict[str, Literal["ok", "unavailable"]] = {
+        "mongodb": "ok",
+        "qdrant": "ok",
+        "query_engine": "ok",
+    }
+
+    try:
+        db = get_db()
+        await run_in_threadpool(db.command, "ping")
+    except Exception as exc:
+        dependencies["mongodb"] = "unavailable"
+        logger.warning("Readiness MongoDB check failed (%s)", type(exc).__name__)
+
+    try:
+        await run_in_threadpool(check_qdrant_connection)
+    except Exception as exc:
+        dependencies["qdrant"] = "unavailable"
+        logger.warning("Readiness Qdrant check failed (%s)", type(exc).__name__)
+
+    if getattr(app.state, "query_engine", None) is None:
+        dependencies["query_engine"] = "unavailable"
+
+    ready = all(value == "ok" for value in dependencies.values())
+    response = ReadinessResponse(
+        status="ready" if ready else "not_ready",
+        dependencies=dependencies,
+    )
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content=response.model_dump(),
     )
 
 @app.get("/status", response_model=HealthResponse, tags=["Health"])
@@ -283,11 +392,8 @@ async def test_database_connection():
         # Get collection stats
         doc_count = collection.count_documents({})
 
-        # Get last document
-        last_doc = collection.find_one(sort=[("published_at", -1)])
-        last_updated = None
-        if last_doc and "published_at" in last_doc:
-            last_updated = last_doc["published_at"].isoformat()
+        last_ingested_at = _latest_collection_timestamp(collection, "ingested_at")
+        latest_published_at = _latest_collection_timestamp(collection, "published_at")
 
         logger.info("Database connection successful - Collection: %s, Documents: %d",
                    collection.name, doc_count)
@@ -296,11 +402,23 @@ async def test_database_connection():
             message="MongoDB connection successful",
             collection=collection.name,
             document_count=doc_count,
-            last_updated=last_updated
+            last_updated=last_ingested_at,
+            latest_published_at=latest_published_at,
         )
     except Exception as e:
         logger.error("Database connection failed: %s", e)
         raise HTTPException(status_code=500, detail=f"Database connection failed: {str(e)}")
+
+
+def _latest_collection_timestamp(collection, field: str) -> str | None:
+    document = collection.find_one(
+        {field: {"$exists": True}},
+        sort=[(field, -1)],
+    )
+    value = document.get(field) if isinstance(document, dict) else None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value if isinstance(value, str) else None
 
 @app.get("/providers", response_model=ProvidersResponse, tags=["Providers"])
 async def get_live_providers():
@@ -317,6 +435,49 @@ async def get_live_providers():
     except Exception as e:
         logger.error("Failed to retrieve provider status: %s", e)
         raise HTTPException(status_code=500, detail=f"Failed to retrieve provider status: {e}")
+
+@app.get(
+    "/providers/{provider_name}/health",
+    response_model=ProviderHealthResponse,
+    tags=["Providers"],
+)
+async def check_live_provider(provider_name: str):
+    """Make one explicit, low-volume request to verify an external provider."""
+    provider_manager = getattr(app.state, "provider_manager", None)
+    if provider_manager is None:
+        raise HTTPException(status_code=503, detail="Live provider manager not initialized")
+
+    try:
+        provider_status = provider_manager.get_provider_status(provider_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if not provider_status["configured"]:
+        raise HTTPException(status_code=424, detail=f"Provider '{provider_name}' is not configured")
+
+    try:
+        articles = await provider_manager.fetch_provider_articles(
+            provider_name,
+            "finance",
+            1,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Provider health check failed for %s (%s)",
+            provider_name,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"Provider '{provider_name}' is unreachable",
+        ) from exc
+
+    return ProviderHealthResponse(
+        name=provider_name,
+        reachable=True,
+        articles_returned=len(articles),
+        checked_at=datetime.now(timezone.utc).isoformat(),
+    )
 
 @app.post("/providers/{provider_name}/enable", response_model=ProviderStatus, tags=["Providers"])
 async def enable_provider(provider_name: str):
@@ -445,6 +606,7 @@ async def get_articles(
                     "content": article.get("content", ""),
                     "url": article.get("url", ""),
                     "published_at": article["published_at"].isoformat() if article.get("published_at") else "",
+                    "ingested_at": article["ingested_at"].isoformat() if hasattr(article.get("ingested_at"), "isoformat") else article.get("ingested_at"),
                     "language": article.get("language", "en"),
                     "vectorized": article.get("vectorized", False),
                     "vectorized_at": article.get("vectorized_at").isoformat() if article.get("vectorized_at") else None,
@@ -477,22 +639,18 @@ async def get_articles_status():
         vectorized = collection.count_documents({"vectorized": True})
         non_vectorized = collection.count_documents({"vectorized": False})
 
-        # Get last ingestion timestamp
-        last_doc = collection.find_one(sort=[("published_at", -1)])
-        last_ingestion = None
-        if last_doc and "published_at" in last_doc:
-            published_at = last_doc["published_at"]
-            # Handle both datetime objects and ISO strings
-            if hasattr(published_at, 'isoformat'):
-                last_ingestion = published_at.isoformat()
-            else:
-                last_ingestion = str(published_at)
+        last_ingestion = (
+            _latest_collection_timestamp(collection, "ingested_at")
+            or _latest_collection_timestamp(collection, "first_ingested_at")
+        )
+        latest_published_at = _latest_collection_timestamp(collection, "published_at")
 
         return ArticleStatusResponse(
             total_articles=total,
             vectorized_articles=vectorized,
             non_vectorized_articles=non_vectorized,
-            last_ingestion=last_ingestion
+            last_ingestion=last_ingestion,
+            latest_published_at=latest_published_at,
         )
 
     except Exception as e:
@@ -510,7 +668,9 @@ async def query_financial_data(request: QueryRequest):
     start_time = time.time()
 
     try:
-        standalone_query = _condense_query(request.query, request.history)
+        standalone_query = await run_in_threadpool(
+            _condense_query, request.query, request.history
+        )
         
         query_engine = getattr(app.state, 'query_engine', None)
         if query_engine is None:
@@ -548,51 +708,86 @@ async def query_financial_data(request: QueryRequest):
                 )
 
         scraping_answer = None
-        scraping_sources_used = []
+        scraping_sources_used: list[str] = []
+        retrieval_scores: list[float] = []
+        source_errors: list[str] = []
         if "scraping" in sources:
             try:
-                response = query_engine.query(standalone_query)
-                scraping_answer = str(response)
-                for node in response.source_nodes:
-                    if node.metadata.get('url'):
-                        scraping_sources_used.append(node.metadata.get('url'))
+                response = await run_in_threadpool(query_engine.query, standalone_query)
+                scraping_sources_used = _source_urls_from_response(response)
+                scraping_score = _retrieval_score_from_response(response)
+                if scraping_score is not None:
+                    retrieval_scores.append(scraping_score)
+                if getattr(response, "source_nodes", []):
+                    scraping_answer = str(response)
+                else:
+                    logger.info("Qdrant returned no relevant source nodes")
             except Exception as e:
-                logger.warning("Failed to query Qdrant (scraping): %s", e)
+                source_errors.append("scraping")
+                logger.error("Qdrant query failed (%s)", type(e).__name__)
 
         live_answer = None
-        live_sources_used = []
+        live_sources_used: list[str] = []
         if live_sources:
-            keyword_query = _extract_keywords(standalone_query)
-            live_documents = await provider_manager.fetch_documents_for_sources(
-                keyword_query,
-                live_sources,
-                settings.max_articles_per_batch,
+            try:
+                keyword_query = await run_in_threadpool(
+                    _extract_keywords, standalone_query
+                )
+                live_documents = await provider_manager.fetch_documents_for_sources(
+                    keyword_query,
+                    live_sources,
+                    settings.max_articles_per_batch,
+                )
+                if live_documents:
+                    live_engine = await run_in_threadpool(
+                        build_query_engine_from_documents, live_documents
+                    )
+                    live_response = await run_in_threadpool(
+                        live_engine.query, standalone_query
+                    )
+                    live_sources_used = _source_urls_from_response(live_response)
+                    live_score = _retrieval_score_from_response(live_response)
+                    if live_score is not None:
+                        retrieval_scores.append(live_score)
+                    if getattr(live_response, "source_nodes", []):
+                        live_answer = str(live_response)
+            except Exception as e:
+                source_errors.extend(live_sources)
+                logger.error("Live provider query failed (%s)", type(e).__name__)
+
+        if source_errors and not (scraping_answer or live_answer):
+            raise HTTPException(
+                status_code=503,
+                detail="All selected search sources are currently unavailable",
             )
-            if live_documents:
-                live_engine = build_query_engine_from_documents(live_documents)
-                live_response = live_engine.query(standalone_query)
-                live_answer = str(live_response)
-                for doc in live_documents:
-                    url = doc.extra_info.get("url")
-                    provider = doc.extra_info.get("provider")
-                    if url:
-                        live_sources_used.append(url)
-                    elif provider:
-                        live_sources_used.append(f"live:{provider}")
 
         # Combine answers if both are used
         if scraping_answer and live_answer:
-            answer = _merge_scraping_and_live_answers(standalone_query, scraping_answer, live_answer)
+            answer = await run_in_threadpool(
+                _merge_scraping_and_live_answers,
+                standalone_query,
+                scraping_answer,
+                live_answer,
+            )
         else:
-            answer = scraping_answer or live_answer or "No answer available from the selected sources."
+            answer = (
+                scraping_answer
+                or live_answer
+                or "No relevant documents were found in the selected sources."
+            )
 
         processing_time = time.time() - start_time
-        sources_used = scraping_sources_used + live_sources_used
+        sources_used = list(dict.fromkeys(scraping_sources_used + live_sources_used))
 
         result = QueryResponse(
             answer=answer,
             processing_time=round(processing_time, 3),
-            sources_used=sources_used
+            sources_used=sources_used,
+            retrieval_score=max(retrieval_scores) if retrieval_scores else None,
+            warnings=[
+                f"The {source} source was unavailable; the answer may be partial."
+                for source in dict.fromkeys(source_errors)
+            ],
         )
 
         logger.info("Query processed successfully in %.3fs", processing_time)
@@ -614,15 +809,33 @@ async def query_financial_data(request: QueryRequest):
             detail = f"Query processing failed: {error_msg}"
         raise HTTPException(status_code=500, detail=detail)
 
-@app.post("/query/async", tags=["RAG"])
+@app.post(
+    "/query/async",
+    response_model=JobAcceptedResponse,
+    status_code=202,
+    tags=["RAG"],
+)
 async def query_financial_data_async(request: QueryRequest, background_tasks: BackgroundTasks):
-    """
-    Asynchronous query endpoint (for future implementation)
+    """Queue a RAG query and return a job identifier for polling."""
+    return await _submit_job(
+        background_tasks,
+        "query",
+        query_financial_data,
+        request,
+    )
 
-    This endpoint will allow long-running queries to be processed in the background.
-    """
-    # Placeholder for future async implementation
-    raise HTTPException(status_code=501, detail="Async queries not yet implemented")
+
+@app.get("/jobs/{job_id}", response_model=JobStatusResponse, tags=["Jobs"])
+async def get_background_job(job_id: str):
+    """Get the current state and result of a background job."""
+    try:
+        job = await run_in_threadpool(get_job, job_id)
+    except Exception as exc:
+        logger.error("Could not retrieve job %s (%s)", job_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Job tracking is unavailable") from exc
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found or expired")
+    return JobStatusResponse(**job)
 
 # Error handlers
 @app.exception_handler(ValidationError)
@@ -653,7 +866,7 @@ async def run_vectorization(limit: int = 10):
     """Run vectorization pipeline for non-vectorized articles"""
     try:
         logger.info("Starting vectorization pipeline with limit %d", limit)
-        result = vectorize_articles(num_articles=limit)
+        result = await run_in_threadpool(vectorize_articles, num_articles=limit)
         logger.info("Vectorization completed: %s", result)
         return result
     except Exception as e:
@@ -673,7 +886,12 @@ async def run_dlq_processing():
         raise RuntimeError(f"DLQ processing failed: {e}") from e
 
 # Background task endpoints
-@app.post("/fetch-articles", tags=["Ingestion"])
+@app.post(
+    "/fetch-articles",
+    response_model=JobAcceptedResponse,
+    status_code=202,
+    tags=["Ingestion"],
+)
 async def run_fetch_articles(background_tasks: BackgroundTasks, limit: int = 3):
     """
     Launch background article ingestion from RSS feeds only.
@@ -683,15 +901,14 @@ async def run_fetch_articles(background_tasks: BackgroundTasks, limit: int = 3):
     if limit < 1 or limit > 50:
         raise HTTPException(status_code=400, detail="Limit must be between 1 and 50")
 
-    background_tasks.add_task(fetch_articles, limit)
-    logger.info("Started background article ingestion with limit %d", limit)
+    return await _submit_job(background_tasks, "fetch_articles", fetch_articles, limit)
 
-    return {
-        "status": "processing",
-        "message": f"Fetching up to {limit} articles per source in background"
-    }
-
-@app.post("/run-vectorizer", tags=["Ingestion"])
+@app.post(
+    "/run-vectorizer",
+    response_model=JobAcceptedResponse,
+    status_code=202,
+    tags=["Ingestion"],
+)
 async def run_article_vectorizer(background_tasks: BackgroundTasks, limit: int = 10):
     """
     Launch background vectorization pipeline
@@ -701,25 +918,18 @@ async def run_article_vectorizer(background_tasks: BackgroundTasks, limit: int =
     if limit < 1 or limit > 100:
         raise HTTPException(status_code=400, detail="Limit must be between 1 and 100")
 
-    background_tasks.add_task(run_vectorization, limit)
-    logger.info("Started background vectorization with limit %d", limit)
+    return await _submit_job(background_tasks, "vectorization", run_vectorization, limit)
 
-    return {
-        "status": "processing",
-        "message": f"Vectorizing up to {limit} articles per batch in background"
-    }
-
-@app.post("/dlq/retry", tags=["Ingestion"])
+@app.post(
+    "/dlq/retry",
+    response_model=JobAcceptedResponse,
+    status_code=202,
+    tags=["Ingestion"],
+)
 async def retry_dlq_articles(background_tasks: BackgroundTasks):
     """
     Launch background processing of the Dead Letter Queue (DLQ).
     
     Attempts to fetch and parse articles that previously failed.
     """
-    background_tasks.add_task(run_dlq_processing)
-    logger.info("Started background DLQ processing")
-
-    return {
-        "status": "processing",
-        "message": "Processing Dead Letter Queue in background"
-    }
+    return await _submit_job(background_tasks, "dlq_retry", run_dlq_processing)

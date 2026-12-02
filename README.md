@@ -207,12 +207,27 @@ curl "http://localhost:8000/articles?source=reuters&limit=5"
 ### Health Checks
 
 ```bash
-# État général du système
+# Liveness: vérifie que le processus API répond
 curl "http://localhost:8000/health"
 
-# Statistiques détaillées
+# Readiness: vérifie MongoDB, Qdrant et le moteur RAG
+curl "http://localhost:8000/ready"
+
+# État hérité (compatibilité)
 curl "http://localhost:8000/status"
 ```
+
+### Tâches en arrière-plan
+
+Les routes `/query/async`, `/fetch-articles`, `/run-vectorizer` et `/dlq/retry`
+retournent `202 Accepted` avec un `job_id`. Consultez `GET /jobs/{job_id}` pour
+suivre l'état et récupérer le résultat. Les états des tâches sont conservés dans
+MongoDB pendant sept jours; l'exécution elle-même dépend du processus API en cours.
+
+### Vérification d'un provider externe
+
+`GET /providers/{provider_name}/health` effectue une requête explicite de faible
+volume au provider sélectionné. Cet appel peut consommer son quota.
 
 ## 🧪 Tests
 

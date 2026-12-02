@@ -6,7 +6,8 @@ from httpx import AsyncClient
 from fastapi.testclient import TestClient
 import sys
 import os
-from unittest.mock import patch, MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch, MagicMock
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -28,8 +29,55 @@ class TestAPIIntegration:
 
         data = response.json()
         assert data["status"] == "healthy"
-        assert "message" in data
+        assert data["message"] == "API process is alive"
         assert "timestamp" in data
+
+    @patch("src.api.main.check_qdrant_connection")
+    @patch("src.api.main.get_db")
+    @patch("src.api.main.app.state")
+    def test_readiness_endpoint_success(self, mock_app_state, mock_get_db, mock_qdrant_check):
+        mock_app_state.query_engine = MagicMock()
+        mock_get_db.return_value.command.return_value = {"ok": 1}
+
+        response = self.client.get("/ready")
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "ready"
+        assert response.json()["dependencies"] == {
+            "mongodb": "ok",
+            "qdrant": "ok",
+            "query_engine": "ok",
+        }
+        mock_qdrant_check.assert_called_once()
+
+    @patch("src.api.main.check_qdrant_connection", side_effect=RuntimeError("offline"))
+    @patch("src.api.main.get_db")
+    @patch("src.api.main.app.state")
+    def test_readiness_endpoint_reports_qdrant_failure(
+        self, mock_app_state, mock_get_db, mock_qdrant_check
+    ):
+        mock_app_state.query_engine = MagicMock()
+        mock_get_db.return_value.command.return_value = {"ok": 1}
+
+        response = self.client.get("/ready")
+
+        assert response.status_code == 503
+        assert response.json()["status"] == "not_ready"
+        assert response.json()["dependencies"]["qdrant"] == "unavailable"
+
+    @patch("src.api.main.check_qdrant_connection")
+    @patch("src.api.main.get_db", side_effect=RuntimeError("offline"))
+    @patch("src.api.main.app.state")
+    def test_readiness_endpoint_reports_mongodb_failure(
+        self, mock_app_state, mock_get_db, mock_qdrant_check
+    ):
+        mock_app_state.query_engine = MagicMock()
+
+        response = self.client.get("/ready")
+
+        assert response.status_code == 503
+        assert response.json()["dependencies"]["mongodb"] == "unavailable"
+        assert response.json()["dependencies"]["qdrant"] == "ok"
 
     def test_legacy_status_endpoint(self):
         """Test legacy status endpoint"""
@@ -141,7 +189,10 @@ class TestAPIIntegration:
             "_id": "last_id",
             "published_at": "2024-01-01T00:00:00Z"
         }
-        mock_collection.find_one.return_value = mock_last_doc
+        mock_collection.find_one.side_effect = [
+            {"ingested_at": "2026-10-10T00:00:00+00:00"},
+            mock_last_doc,
+        ]
 
         mock_db = {"news-scraped": mock_collection}
         mock_get_db.return_value = mock_db
@@ -153,6 +204,8 @@ class TestAPIIntegration:
         assert data["total_articles"] == 100
         assert data["vectorized_articles"] == 75
         assert data["non_vectorized_articles"] == 25
+        assert data["last_ingestion"] == "2026-10-10T00:00:00+00:00"
+        assert data["latest_published_at"] == "2024-01-01T00:00:00Z"
 
     @patch('src.api.main.app.state')
     def test_query_endpoint_success(self, mock_app_state):
@@ -161,6 +214,12 @@ class TestAPIIntegration:
         mock_engine = MagicMock()
         mock_response = MagicMock()
         mock_response.__str__ = MagicMock(return_value="Test response")
+        mock_response.source_nodes = [
+            SimpleNamespace(
+                metadata={"url": "https://example.com/article"},
+                score=0.87,
+            )
+        ]
         mock_engine.query.return_value = mock_response
 
         mock_app_state.query_engine = mock_engine
@@ -173,6 +232,129 @@ class TestAPIIntegration:
         assert "answer" in data
         assert "processing_time" in data
         assert data["answer"] == "Test response"
+        assert data["sources_used"] == ["https://example.com/article"]
+        assert data["retrieval_score"] == 0.87
+
+    @patch("src.api.main.app.state")
+    def test_query_endpoint_deduplicates_source_urls(self, mock_app_state):
+        mock_engine = MagicMock()
+        mock_response = MagicMock()
+        mock_response.__str__ = MagicMock(return_value="Grounded answer")
+        mock_response.source_nodes = [
+            SimpleNamespace(metadata={"url": "https://example.com/article"}),
+            SimpleNamespace(metadata={"url": "https://example.com/article"}),
+            SimpleNamespace(metadata={"url": "https://example.com/other"}),
+        ]
+        mock_engine.query.return_value = mock_response
+        mock_app_state.query_engine = mock_engine
+
+        response = self.client.post(
+            "/query",
+            json={"query": "Summarize indexed market news", "sources": ["scraping"]},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["sources_used"] == [
+            "https://example.com/article",
+            "https://example.com/other",
+        ]
+
+    @patch("src.api.main.app.state")
+    def test_query_endpoint_returns_503_when_vector_search_fails(self, mock_app_state):
+        mock_engine = MagicMock()
+        mock_engine.query.side_effect = RuntimeError("Qdrant unavailable")
+        mock_app_state.query_engine = mock_engine
+
+        response = self.client.post(
+            "/query",
+            json={"query": "Find indexed market news", "sources": ["scraping"]},
+        )
+
+        assert response.status_code == 503
+        assert "search sources are currently unavailable" in response.json()["detail"]
+
+    @patch("src.api.main.app.state")
+    def test_query_endpoint_abstains_when_no_nodes_are_retrieved(self, mock_app_state):
+        mock_engine = MagicMock()
+        mock_response = MagicMock()
+        mock_response.__str__ = MagicMock(return_value="Unsupported generated answer")
+        mock_response.source_nodes = []
+        mock_engine.query.return_value = mock_response
+        mock_app_state.query_engine = mock_engine
+
+        response = self.client.post(
+            "/query",
+            json={"query": "Find indexed market news", "sources": ["scraping"]},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["answer"] == (
+            "No relevant documents were found in the selected sources."
+        )
+        assert response.json()["sources_used"] == []
+
+    @patch("src.api.main._run_and_record_job", new_callable=AsyncMock)
+    @patch("src.api.main.create_job")
+    def test_async_query_is_accepted_and_returns_job_id(
+        self, mock_create_job, mock_run_job
+    ):
+        mock_create_job.return_value = {"job_id": "job-123"}
+
+        response = self.client.post(
+            "/query/async",
+            json={"query": "Summarize indexed market news", "sources": ["scraping"]},
+        )
+
+        assert response.status_code == 202
+        assert response.json() == {
+            "job_id": "job-123",
+            "status": "queued",
+            "status_url": "/jobs/job-123",
+        }
+        mock_run_job.assert_awaited_once()
+
+    @patch("src.api.main.get_job")
+    def test_get_background_job(self, mock_get_job):
+        mock_get_job.return_value = {
+            "job_id": "job-123",
+            "job_type": "query",
+            "status": "succeeded",
+            "created_at": "2026-12-02T12:00:00+00:00",
+            "updated_at": "2026-12-02T12:00:01+00:00",
+            "result": {"answer": "Test answer"},
+            "error": None,
+        }
+
+        response = self.client.get("/jobs/job-123")
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "succeeded"
+        assert response.json()["result"]["answer"] == "Test answer"
+
+    @patch("src.api.main.app.state")
+    def test_provider_health_checks_external_provider_on_demand(self, mock_app_state):
+        manager = MagicMock()
+        manager.get_provider_status.return_value = {"configured": True}
+        manager.fetch_provider_articles = AsyncMock(return_value=[{"title": "Article"}])
+        mock_app_state.provider_manager = manager
+
+        response = self.client.get("/providers/newsapi/health")
+
+        assert response.status_code == 200
+        assert response.json()["reachable"] is True
+        assert response.json()["articles_returned"] == 1
+        manager.fetch_provider_articles.assert_awaited_once_with("newsapi", "finance", 1)
+
+    @patch("src.api.main.app.state")
+    def test_provider_health_rejects_unconfigured_provider(self, mock_app_state):
+        manager = MagicMock()
+        manager.get_provider_status.return_value = {"configured": False}
+        mock_app_state.provider_manager = manager
+
+        response = self.client.get("/providers/marketaux/health")
+
+        assert response.status_code == 424
+        manager.fetch_provider_articles.assert_not_called()
 
     @patch('src.api.main.app.state')
     def test_query_endpoint_no_engine(self, mock_app_state):

@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from pymongo import UpdateOne
 import qdrant_client
+from uuid import NAMESPACE_URL, uuid5
 from llama_index.core import VectorStoreIndex, Document, Settings
 from llama_index.vector_stores.qdrant import QdrantVectorStore
 from llama_index.core.node_parser import SentenceSplitter
@@ -11,6 +12,16 @@ from src.utils.logger import get_logger
 from src.config import settings
 
 logger = get_logger(__name__)
+
+def _assign_deterministic_node_ids(nodes) -> None:
+    """Keep Qdrant point IDs stable so retrying a batch upserts its prior chunks."""
+    article_chunk_counts: dict[str, int] = {}
+    for node in nodes:
+        article_id = str(node.metadata.get("_id") or node.id_)
+        chunk_index = article_chunk_counts.get(article_id, 0)
+        article_chunk_counts[article_id] = chunk_index + 1
+        node.id_ = str(uuid5(NAMESPACE_URL, f"finsight-rag:{article_id}:{chunk_index}"))
+
 
 def get_article(numb_articles: int = 5) -> list:
     """
@@ -179,6 +190,8 @@ def load_to_qdrant(documents, embedding_model: str = None):
         if not nodes:
             logger.warning("No nodes generated from documents")
             return []
+
+        _assign_deterministic_node_ids(nodes)
 
         # Initialize Qdrant client
         client = qdrant_client.QdrantClient(

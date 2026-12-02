@@ -9,6 +9,7 @@ from llama_index.core.schema import Document
 from llama_index.core.query_engine import BaseQueryEngine
 from llama_index.vector_stores.qdrant import QdrantVectorStore
 from typing import List, Optional
+from uuid import NAMESPACE_URL, uuid5
 from src.utils.logger import get_logger
 from src.rag.prompts import QA_PROMPT
 from src.config import settings
@@ -92,6 +93,14 @@ def _setup_qdrant_client() -> qdrant_client.QdrantClient:
     except Exception as e:
         logger.error("Failed to connect to Qdrant: %s", e)
         raise
+
+def check_qdrant_connection() -> None:
+    """Verify Qdrant connectivity and the collection used by the query engine."""
+    client = _setup_qdrant_client()
+    try:
+        client.get_collection(collection_name="finsight_news")
+    finally:
+        client.close()
 
 def brain_setup():
     """

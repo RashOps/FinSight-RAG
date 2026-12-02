@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, field_validator, ConfigDict
-from typing import Optional, List
+from typing import Any, Literal, Optional, List
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -60,7 +60,11 @@ class QueryResponse(BaseModel):
         default=None,
         ge=0.0,
         le=1.0,
-        description="Confidence score of the answer (0.0 to 1.0)"
+        description="Reserved for a calibrated confidence score; currently not calculated"
+    )
+    retrieval_score: Optional[float] = Field(
+        default=None,
+        description="Similarity score of the highest-ranked retrieved node, when available"
     )
     sources_used: Optional[List[str]] = Field(
         default_factory=list,
@@ -71,6 +75,28 @@ class QueryResponse(BaseModel):
         ge=0.0,
         description="Time taken to process the query in seconds"
     )
+    warnings: List[str] = Field(
+        default_factory=list,
+        description="Warnings for selected sources that failed while other sources returned results"
+    )
+
+class ReadinessResponse(BaseModel):
+    status: Literal["ready", "not_ready"]
+    dependencies: dict[str, Literal["ok", "unavailable"]]
+
+class JobAcceptedResponse(BaseModel):
+    job_id: str
+    status: Literal["queued"]
+    status_url: str
+
+class JobStatusResponse(BaseModel):
+    job_id: str
+    job_type: str
+    status: Literal["queued", "running", "succeeded", "failed"]
+    created_at: str
+    updated_at: str
+    result: Optional[Any] = None
+    error: Optional[str] = None
 
 class ProviderStatus(BaseModel):
     """Schema for provider status metadata"""
@@ -78,6 +104,12 @@ class ProviderStatus(BaseModel):
     enabled: bool
     configured: bool
     description: Optional[str] = None
+
+class ProviderHealthResponse(BaseModel):
+    name: str
+    reachable: bool
+    articles_returned: int
+    checked_at: str
 
 class ProvidersResponse(BaseModel):
     """Schema for provider status listing"""
@@ -133,6 +165,10 @@ class ArticleSchema(BaseModel):
         ...,
         description="Publication date in ISO format"
     )
+    ingested_at: Optional[str] = Field(
+        default=None,
+        description="Date the article was last ingested into MongoDB"
+    )
     language: str = Field(
         default="en",
         min_length=2,
@@ -174,7 +210,7 @@ class ArticleSchema(BaseModel):
             raise ValueError('Invalid URL format')
         return v
 
-    @field_validator('published_at', 'vectorized_at')
+    @field_validator('published_at', 'ingested_at', 'vectorized_at')
     @classmethod
     def validate_datetime(cls, v: Optional[str]) -> Optional[str]:
         """Validate datetime string format"""
@@ -199,10 +235,15 @@ class DatabaseStatusResponse(BaseModel):
     collection: str
     document_count: Optional[int] = None
     last_updated: Optional[str] = None
+    latest_published_at: Optional[str] = None
 
 class ArticleStatusResponse(BaseModel):
     """Schema for article status summary"""
     total_articles: int
     vectorized_articles: int
     non_vectorized_articles: int
-    last_ingestion: Optional[str] = None
+    last_ingestion: Optional[str] = Field(
+        default=None,
+        description="Latest ingested_at timestamp, not the article publication date"
+    )
+    latest_published_at: Optional[str] = None
