@@ -162,6 +162,13 @@ RSS d'au moins 100 caractères est conservé comme contenu partiel à vectoriser
 Les workflows de maintien en activité pingent Hugging Face chaque jour et
 Qdrant environ tous les cinq jours.
 
+Pour l'ingestion, définir `WEBSHARE_PROXIES` dans `.env` et comme secret
+GitHub Actions. La liste attend des entrées `host:port:username:password`
+séparées par des virgules ou des retours à la ligne; seule la première entrée
+est utilisée, sans rotation. Webshare n'est sollicité que si Scrape.do retourne
+`401` (crédits indisponibles). Les réponses `401`, `403` ou `429` des sources
+ne déclenchent pas de changement de proxy.
+
 #### Collecte manuelle
 
 ```bash

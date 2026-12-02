@@ -19,6 +19,7 @@ jobs:
       cohere_api_key: ${{ secrets.COHERE_API_KEY }}
       mongo_db_name: "finsight-db"
       scrape_do_api_key: ${{ secrets.SCRAPE_DO_API_KEY }}
+      webshare_proxies: ${{ secrets.WEBSHARE_PROXIES }}
       max_articles_per_batch: 3
 
     steps:
