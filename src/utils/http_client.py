@@ -9,8 +9,9 @@ Architecture:
 
 import asyncio
 import random
+import re
 from typing import Optional
-from urllib.parse import urlparse, quote_plus
+from urllib.parse import quote, urlparse
 from dataclasses import dataclass, field
 
 from curl_cffi.requests import AsyncSession, Response
@@ -51,6 +52,47 @@ class ProxyAuthenticationError(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("Proxy authentication failed (HTTP 407)")
+
+
+class ScrapeDoQuotaExhausted(RuntimeError):
+    """Scrape.do reports that the account has no remaining credits."""
+
+    def __init__(self) -> None:
+        super().__init__("Scrape.do credits are unavailable (HTTP 401)")
+
+
+def _first_webshare_proxy_url(proxy_list: str) -> Optional[str]:
+    entries = [
+        entry.strip()
+        for entry in re.split(r"[,\r\n]+", proxy_list)
+        if entry.strip()
+    ]
+    if not entries:
+        return None
+
+    parts = entries[0].split(":", maxsplit=3)
+    if len(parts) != 4:
+        raise ValueError(
+            "The first WEBSHARE_PROXIES entry must be host:port:username:password"
+        )
+
+    host, port, username, password = parts
+    if (
+        not host
+        or not port.isdecimal()
+        or not 1 <= int(port) <= 65535
+        or not username
+        or not password
+        or any(character in host for character in "/@?#")
+    ):
+        raise ValueError(
+            "The first WEBSHARE_PROXIES entry must be host:port:username:password"
+        )
+
+    return (
+        f"http://{quote(username, safe='')}:{quote(password, safe='')}"
+        f"@{host}:{port}"
+    )
 
 
 class StealthHttpClient:
@@ -128,6 +170,39 @@ class StealthHttpClient:
                 if resp:
                     logger.info("Scrape.do fallback succeeded for %s", url)
                     return resp
+            except ScrapeDoQuotaExhausted:
+                proxy_url = _first_webshare_proxy_url(settings.webshare_proxies)
+                if not proxy_url:
+                    raise RuntimeError(
+                        "Scrape.do credits are unavailable and WEBSHARE_PROXIES "
+                        "is not configured"
+                    ) from None
+
+                logger.warning(
+                    "Scrape.do credits are unavailable; trying the first "
+                    "configured Webshare proxy"
+                )
+                try:
+                    resp = await self._curl_request(
+                        url,
+                        self._primary_impersonate,
+                        proxy=proxy_url,
+                        proxy_provider="webshare",
+                    )
+                except (ProxyAuthenticationError, UpstreamHTTPStatusError):
+                    raise
+                except Exception as exc:
+                    error_name = type(exc).__name__
+                    logger.warning("Webshare proxy failed (%s)", error_name)
+                    raise RuntimeError(
+                        f"Webshare proxy request failed ({error_name})"
+                    ) from None
+
+                if resp:
+                    return resp
+                raise RuntimeError(
+                    "Webshare proxy returned no usable response"
+                ) from None
             except ProxyAuthenticationError:
                 logger.error(
                     "Scrape.do proxy authentication failed; verify SCRAPE_DO_API_KEY."
@@ -186,7 +261,11 @@ class StealthHttpClient:
     # ------------------------------------------------------------------ #
 
     async def _curl_request(
-        self, url: str, impersonate: str, proxy: Optional[str] = None
+        self,
+        url: str,
+        impersonate: str,
+        proxy: Optional[str] = None,
+        proxy_provider: Optional[str] = None,
     ) -> Optional[StealthResponse]:
         """Single curl_cffi request with dynamic headers."""
         headers = self._build_headers(url)
@@ -203,6 +282,9 @@ class StealthHttpClient:
 
         if response.status_code == 407:
             raise ProxyAuthenticationError()
+
+        if response.status_code == 401 and proxy_provider == "scrape_do":
+            raise ScrapeDoQuotaExhausted()
 
         if response.status_code in (401, 403, 429):
             raise UpstreamHTTPStatusError(response.status_code)
@@ -222,13 +304,18 @@ class StealthHttpClient:
         )
 
     async def _scrape_do_request(self, url: str) -> Optional[StealthResponse]:
-        """Scrape.do Proxy fallback to bypass severe IP bans."""
-        proxy_url = f"http://{settings.scrape_do_api_key}:customHeaders=false@proxy.scrape.do:8080"
+        """Send a request through Scrape.do's proxy transport."""
+        token = quote(settings.scrape_do_api_key, safe="")
+        proxy_url = f"http://{token}:customHeaders=false@pm.scrape.do:8080"
         
         logger.debug("Attempting Scrape.do Proxy Mode for %s", url)
         
-        # Call the original target URL using the Scrape.do proxy
-        resp = await self._curl_request(url, self._primary_impersonate, proxy=proxy_url)
+        resp = await self._curl_request(
+            url,
+            self._primary_impersonate,
+            proxy=proxy_url,
+            proxy_provider="scrape_do",
+        )
         
         return resp
 

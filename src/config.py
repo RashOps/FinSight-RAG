@@ -212,6 +212,10 @@ class Settings(BaseSettings):
         default="",
         description="Scrape.do API token for proxy fallback"
     )
+    webshare_proxies: str = Field(
+        default="",
+        description="Webshare proxy list in host:port:username:password format"
+    )
 
     # DLQ Settings
     dlq_max_retries: int = Field(
